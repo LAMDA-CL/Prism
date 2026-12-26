@@ -2577,7 +2577,6 @@ class DrapeModel(torch.nn.Module):
             concat_images = torch.cat([image for image in images], dim=0)
             image_features = self.model.encode_images(concat_images)
             split_sizes = [image.shape[0] for image in images]
-            clip_image_features = torch.stack([chunk.mean(0) for chunk in torch.split(clip_image_features, split_sizes)])
             image_features = torch.split(image_features, split_sizes, dim=0)
             image_features = [
                 x.flatten(0, 1).to(self.model.device) for x in image_features

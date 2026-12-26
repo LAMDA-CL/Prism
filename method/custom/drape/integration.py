@@ -118,7 +118,7 @@ class DrapeIntegration(CLIntegration):
             # Sum only this task's observations. Historical statistics are merged
             # exactly once by compute_and_save_null_space below.
             device = next(drape.model.parameters()).device
-            for name, collector in drape._feature_collectors.items():
+            for name, collector in sorted(drape._feature_collectors.items()):
                 layer = drape.model.get_model().mm_projector.get_submodule(name[len("mm_projector."):])
                 cov = collector.cov_matrix
                 if cov is None:

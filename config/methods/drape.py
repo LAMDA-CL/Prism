@@ -7,6 +7,7 @@ TRAIN_FLAG_OVERRIDES = {
     "--freeze_mm_mlp_adapter": "False",
     "--num_train_epochs": "1",
     "--learning_rate": "2e-4",
+    "--mm_projector_lr": "2e-5",
     "--weight_decay": "0",
     "--warmup_ratio": "0.03",
     "--lr_scheduler_type": "cosine",
