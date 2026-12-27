@@ -71,6 +71,9 @@ class InferenceContext:
     model: Any
     image_processor: Any
     model_name: str
+    generation_calls: int = 0
+    largest_batch: int = 0
+    variable_length_batches: int = 0
 
 
 class BaseInferenceAdapter(ABC):
@@ -133,7 +136,15 @@ class InferenceEngine:
         )
 
     def run(self, args: Any) -> None:
+        batch_size = int(getattr(args, "batch_size", 1))
+        if batch_size <= 0:
+            raise ValueError("Inference batch size must be positive.")
         tokenizer, model, image_processor, model_name = self._load_model(args)
+        # The multimodal backbone removes padding, expands image tokens and
+        # pads the embeddings again. Both passes must end on a real token.
+        tokenizer.padding_side = "left"
+        model.config.tokenizer_padding_side = "left"
+        model.eval()
         context = InferenceContext(
             args=args,
             tokenizer=tokenizer,
@@ -148,7 +159,6 @@ class InferenceEngine:
         answers_file = os.path.expanduser(args.answers_file)
         os.makedirs(os.path.dirname(answers_file), exist_ok=True)
 
-        batch_size = getattr(args, "batch_size", 1)
         print(
             f"Evaluating {len(samples)} questions (batch size {batch_size}), saving to {answers_file}")
 
@@ -187,6 +197,10 @@ class InferenceEngine:
                                 raise
                     raise exc
 
+                if len(outputs) != len(batch_samples):
+                    raise RuntimeError(
+                        f"Received {len(outputs)} predictions for {len(batch_samples)} questions."
+                    )
                 for sample, output in zip(batch_samples, outputs):
                     result = {
                         "question_id": sample["question_id"],
@@ -199,6 +213,12 @@ class InferenceEngine:
                     file.write(json.dumps(result, ensure_ascii=False) + "\n")
                 if getattr(args, "flush_each_line", False):
                     file.flush()
+
+        print(
+            f"[infer] chunk={args.chunk_idx} pid={os.getpid()} samples={len(samples)} "
+            f"generate_calls={context.generation_calls} largest_batch={context.largest_batch} "
+            f"variable_length_batches={context.variable_length_batches}", flush=True,
+        )
 
 
 def read_image(image_path: str) -> Image.Image:

@@ -44,6 +44,65 @@ def _vision_input_device_dtype(context: InferenceContext) -> tuple[torch.device,
     return dev, llm_dtype
 
 
+def _generate_batches(
+    context: InferenceContext,
+    prompts: List[str],
+    tokens: List[torch.Tensor],
+    pixels: List[Optional[torch.Tensor]],
+) -> List[Dict[str, str]]:
+    """Generate compatible rows together, then restore the input order."""
+    # One dense image tensor cannot represent text-only rows or mixed
+    # resolutions. Group by image shape, never by prompt length.
+    groups = {}
+    for index, image in enumerate(pixels):
+        key = tuple(image.shape) if image is not None else None
+        groups.setdefault(key, []).append(index)
+
+    from core.load_model import _resolve_model_device
+
+    device = _resolve_model_device(context.model)
+    pad_id = context.tokenizer.pad_token_id
+    if pad_id is None:
+        pad_id = context.tokenizer.eos_token_id
+    conv = conv_templates[context.args.conv_mode]
+    stop = conv.sep2 if conv.sep_style == SeparatorStyle.TWO else conv.sep
+    outputs = [{} for _ in prompts]
+    for shape, indices in groups.items():
+        lengths = [len(tokens[i]) for i in indices]
+        width = max(lengths)
+        input_ids = torch.full((len(indices), width), pad_id, dtype=torch.long)
+        mask = torch.zeros_like(input_ids)
+        for row, i in enumerate(indices):
+            length = lengths[row]
+            input_ids[row, -length:] = tokens[i]
+            # pad_id can also be a legitimate EOS token.
+            mask[row, -length:] = 1
+
+        images = None
+        if shape is not None:
+            img_device, img_dtype = _vision_input_device_dtype(context)
+            images = torch.stack([pixels[i] for i in indices]).to(
+                device=img_device, dtype=img_dtype, non_blocking=True,
+            )
+        generated = default_generate(
+            context.model, input_ids.to(device, non_blocking=True), images, context.args,
+            attention_mask=mask.to(device, non_blocking=True),
+        )
+        if len(generated) != len(indices):
+            raise RuntimeError(f"Generated {len(generated)} rows for {len(indices)} prompts.")
+        context.generation_calls += 1
+        context.largest_batch = max(context.largest_batch, len(indices))
+        context.variable_length_batches += int(min(lengths) != width)
+        # Each row can finish at a different time. Truncate only its own
+        # decoded answer, never the other rows in the batch.
+        answers = context.tokenizer.batch_decode(generated[:, width:], skip_special_tokens=True)
+        for i, answer in zip(indices, answers):
+            if stop and stop.strip():
+                answer = answer.split(stop, 1)[0]
+            outputs[i] = {"prompt": prompts[i], "text": answer.strip()}
+    return outputs
+
+
 class DefaultTaskAdapter(BaseInferenceAdapter):
     def __init__(self, recursive_image_search: bool = True, auto_mmtag_for_plain: bool = False) -> None:
         self.recursive_image_search = recursive_image_search
@@ -85,8 +144,10 @@ class DefaultTaskAdapter(BaseInferenceAdapter):
 
         for sample in samples:
             question = sample["text"]
-            qs = self._build_question_with_image_token(
-                question, context.model.config)
+            image_file = sample.get("image")
+            qs = question.replace(DEFAULT_IMAGE_TOKEN, "")
+            if image_file:
+                qs = self._build_question_with_image_token(qs, context.model.config)
 
             conv = conv_templates[context.args.conv_mode].copy()
             conv.append_message(conv.roles[0], qs)
@@ -94,73 +155,19 @@ class DefaultTaskAdapter(BaseInferenceAdapter):
             prompt = conv.get_prompt()
             prompts.append(question)
 
-            image_file = sample.get("image", None)
+            image_tensor = None
             if image_file:
-                image_path = self._resolve_image_path(
-                    image_file, context.args.image_folder)
-                image = read_image(image_path)
-                image_tensor = process_images(
-                    [image], context.image_processor, context.model.config)[0]
-                images_list.append(image_tensor)
+                image_path = self._resolve_image_path(image_file, context.args.image_folder)
+                with read_image(image_path) as image:
+                    image_tensor = process_images(
+                        [image], context.image_processor, context.model.config)[0]
+            images_list.append(image_tensor)
 
             input_id = tokenizer_image_token(
                 prompt, context.tokenizer, IMAGE_TOKEN_INDEX, return_tensors="pt")
             input_ids_list.append(input_id)
 
-        # LLaVA `prepare_inputs_labels_for_multimodal` treats left-pad tokens as real
-        # tokens. pad_token often equals eos, so batched ArxivQA (high length variance)
-        # collapses to "." / "Ъ". Generate independently when lengths differ.
-        if len(samples) > 1:
-            lengths = [int(ids.numel()) for ids in input_ids_list]
-            if max(lengths) != min(lengths):
-                return [self.infer_batch([sample], context)[0] for sample in samples]
-
-        pad_token_id = context.tokenizer.pad_token_id if context.tokenizer.pad_token_id is not None else context.tokenizer.eos_token_id
-        max_len = max(len(ids) for ids in input_ids_list)
-
-        padded_input_ids = []
-        attention_mask = []
-        for ids in input_ids_list:
-            pad_len = max_len - len(ids)
-            padded = torch.cat(
-                [torch.full((pad_len,), pad_token_id, dtype=torch.long), ids])
-            mask = torch.cat([torch.zeros(pad_len, dtype=torch.long),
-                             torch.ones(len(ids), dtype=torch.long)])
-            padded_input_ids.append(padded)
-            attention_mask.append(mask)
-
-        input_ids = torch.stack(padded_input_ids).to(
-            device="cuda", non_blocking=True)
-        attention_mask = torch.stack(attention_mask).to(
-            device="cuda", non_blocking=True)
-
-        if len(images_list) > 0:
-            img_device, img_dtype = _vision_input_device_dtype(context)
-            if all(img.shape == images_list[0].shape for img in images_list):
-                images = torch.stack(images_list).to(
-                    dtype=img_dtype, device=img_device, non_blocking=True)
-            else:
-                images = [
-                    img.to(dtype=img_dtype, device=img_device, non_blocking=True)
-                    for img in images_list
-                ]
-        else:
-            images = None
-
-        output_ids = default_generate(
-            context.model, input_ids, images, context.args, attention_mask=attention_mask
-        )
-
-        outputs = []
-        for i in range(len(samples)):
-            out_text = context.tokenizer.decode(
-                output_ids[i, max_len:], skip_special_tokens=True).strip()
-            outputs.append({
-                "prompt": prompts[i],
-                "text": out_text,
-            })
-
-        return outputs
+        return _generate_batches(context, prompts, input_ids_list, images_list)
 
 
 class ScienceQATaskAdapter(BaseInferenceAdapter):
@@ -214,12 +221,11 @@ class ScienceQATaskAdapter(BaseInferenceAdapter):
             qs = question.replace("<image>", "").strip()
             cur_prompt = qs
 
-            if "image" in sample:
-                image = read_image(os.path.join(
-                    context.args.image_folder, sample["image"]))
-                image_tensor = context.image_processor.preprocess(
-                    image, return_tensors="pt")["pixel_values"][0]
-                images_list.append(image_tensor)
+            image_tensor = None
+            if sample.get("image"):
+                with read_image(os.path.join(context.args.image_folder, sample["image"])) as image:
+                    image_tensor = context.image_processor.preprocess(
+                        image, return_tensors="pt")["pixel_values"][0]
 
                 if getattr(context.model.config, "mm_use_im_start_end", False):
                     qs = DEFAULT_IM_START_TOKEN + DEFAULT_IMAGE_TOKEN + \
@@ -227,8 +233,7 @@ class ScienceQATaskAdapter(BaseInferenceAdapter):
                 else:
                     qs = DEFAULT_IMAGE_TOKEN + "\n" + qs
                 cur_prompt = "<image>\n" + cur_prompt
-            else:
-                pass
+            images_list.append(image_tensor)
 
             if getattr(context.args, "single_pred_prompt", False):
                 suffix = "Answer with the option's letter from the given choices directly."
@@ -245,61 +250,7 @@ class ScienceQATaskAdapter(BaseInferenceAdapter):
                 prompt, context.tokenizer, IMAGE_TOKEN_INDEX, return_tensors="pt")
             input_ids_list.append(input_id)
 
-        if len(samples) > 1:
-            lengths = [int(ids.numel()) for ids in input_ids_list]
-            if max(lengths) != min(lengths):
-                return [self.infer_batch([sample], context)[0] for sample in samples]
-
-        pad_token_id = context.tokenizer.pad_token_id if context.tokenizer.pad_token_id is not None else context.tokenizer.eos_token_id
-        max_len = max(len(ids) for ids in input_ids_list)
-        padded_input_ids = []
-        attention_mask = []
-        for ids in input_ids_list:
-            pad_len = max_len - len(ids)
-            padded = torch.cat(
-                [torch.full((pad_len,), pad_token_id, dtype=torch.long), ids])
-            mask = torch.cat([torch.zeros(pad_len, dtype=torch.long),
-                             torch.ones(len(ids), dtype=torch.long)])
-            padded_input_ids.append(padded)
-            attention_mask.append(mask)
-
-        input_ids = torch.stack(padded_input_ids).cuda()
-        attention_mask = torch.stack(attention_mask).cuda()
-
-        if len(images_list) > 0:
-            if all(img.shape == images_list[0].shape for img in images_list):
-                images = torch.stack(images_list).half().cuda()
-            else:
-                images = [img.half().cuda() for img in images_list]
-        else:
-            images = None
-
-        conv = conv_templates[context.args.conv_mode].copy()
-        stop_str = conv.sep if conv.sep_style != SeparatorStyle.TWO else conv.sep2
-
-        output_ids = default_generate(
-            context.model,
-            input_ids,
-            images,
-            context.args,
-            attention_mask=attention_mask,
-            max_new_tokens=getattr(context.args, "max_new_tokens", 1024),
-        )
-
-        outputs = []
-        for i in range(len(samples)):
-            out_text = context.tokenizer.decode(
-                output_ids[i, max_len:], skip_special_tokens=True).strip()
-            if out_text.endswith(stop_str):
-                out_text = out_text[:-len(stop_str)]
-            out_text = out_text.strip()
-
-            outputs.append({
-                "prompt": prompts[i],
-                "text": out_text,
-            })
-
-        return outputs
+        return _generate_batches(context, prompts, input_ids_list, images_list)
 
     def _infer_one_serial(self, sample: Dict[str, Any], context: InferenceContext) -> Dict[str, str]:
         question = sample["text"]

@@ -1,6 +1,23 @@
 import argparse
+import os
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List
+
+# Only inference workers opt into the Ascend shim. It must run before the
+# first import of Transformers or DeepSpeed, after device visibility is set.
+if os.environ.get("PRISM_AUTO_NPU") == "1":
+    import torch_npu.contrib.transfer_to_npu  # noqa: F401
+    import torch
+    import torch.distributed.elastic.agent.server.api as elastic_api
+
+    if hasattr(torch.npu, "is_bf16_supported"):
+        torch.cuda.is_bf16_supported = torch.npu.is_bf16_supported
+    # DeepSpeed 0.10 imports these names from older PyTorch releases.
+    if not hasattr(elastic_api, "log"):
+        elastic_api.log = elastic_api.logger
+    if not hasattr(elastic_api, "_get_socket_with_port"):
+        from torch.distributed.elastic.utils.distributed import get_socket_with_port
+        elastic_api._get_socket_with_port = get_socket_with_port
 
 from backbone.shared.eval.inference_engine import InferenceEngine
 from backbone.shared.eval.task_adapters import DefaultTaskAdapter, ScienceQATaskAdapter

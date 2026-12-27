@@ -2,11 +2,17 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import json
+import math
 import os
 import subprocess
 import sys
 import threading
 import shlex
+import tempfile
+import time
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable
@@ -642,184 +648,116 @@ def _append_infer_backbone_args(
     return cmd
 
 
-def _run_inference_one_chunk(
-    task: dict,
-    *,
-    model_path: str,
-    paths: dict,
-    gpu_id: int,
-    chunks: int,
-    chunk_idx: int,
-    output_file: Path,
-    train_method: str,
-    temperature: str,
-    conv_mode: str,
-    batch_size: int,
-    benchmark: str,
-    backbone_id: str,
-    load_4bit: bool | None = None,
-    load_8bit: bool | None = None,
-):
-    eval_config = task["eval"]
-    ui_method = INFERENCE_METHOD_MAP.get(task["name"], "default")
+def _infer_worker_env(device_id: int, policy: str, debug: bool) -> dict[str, str]:
+    env = _build_env()
+    env["PYPRISM_LOG_LEVEL"] = "DEBUG" if debug else "INFER"
+    env["MCIT_SHARD_POLICY"] = policy
+    env["CUDA_VISIBLE_DEVICES"] = str(device_id)
+    use_npu = env.get("PRISM_AUTO_NPU", "1" if env.get("ASCEND_HOME_PATH") else "0")
+    if use_npu.strip().lower() in {"1", "true", "yes", "on"}:
+        env["PRISM_AUTO_NPU"] = "1"
+        env["ASCEND_RT_VISIBLE_DEVICES"] = str(device_id)
+        env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+        env.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
+    return env
 
-    cmd = [
-        sys.executable,
-        "-m",
-        "backbone.shared.eval.model_unified",
-        ui_method,
-        "--method",
-        str(train_method),
-        "--model-path",
-        str(model_path),
-        "--model-base",
-        paths["BASE_MODEL_PATH"],
-        "--question-file",
-        str(task["test_data_path"]),
-        "--image-folder",
-        _task_image_folder(task),
-        "--answers-file",
-        str(output_file),
-        "--batch-size",
-        str(int(batch_size)),
-        "--num-chunks",
-        str(chunks),
-        "--chunk-idx",
-        str(chunk_idx),
-        "--temperature",
-        str(temperature),
-        "--conv-mode",
-        str(conv_mode),
-        "--benchmark",
-        str(benchmark),
-    ]
-    cmd = _append_infer_backbone_args(
-        cmd,
-        paths,
-        backbone_id,
-        train_method=train_method,
-        load_4bit=load_4bit,
-        load_8bit=load_8bit,
-    )
 
-    if eval_config.get("inference_args"):
-        cmd.extend(_format_args(eval_config["inference_args"], **task))
-
-    env = os.environ.copy()
-    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-    # Note: output capture happens at caller level via _stream_run.
-    subprocess.run([str(x) for x in cmd], env=env, cwd=str(PROJECT_ROOT), check=True)
+def _merge_inference_chunks(
+    files: list[Path], merged: Path, questions: list, owners: list[int], *, check_prompt: bool,
+) -> None:
+    """Read each shard in source order. An ID alone need not identify a question."""
+    with ExitStack() as stack:
+        streams = [stack.enter_context(path.open(encoding="utf-8")) for path in files]
+        out = stack.enter_context(merged.open("w", encoding="utf-8"))
+        for index, (question, worker) in enumerate(zip(questions, owners)):
+            raw = streams[worker].readline()
+            if not raw.strip():
+                raise RuntimeError(f"Missing prediction for row {index} in {files[worker]}")
+            prediction = json.loads(raw)
+            if (not isinstance(prediction, dict)
+                    or prediction.get("question_id") != question["question_id"]
+                    or not isinstance(prediction.get("text"), str)
+                    or (check_prompt and prediction.get("prompt") != question["text"])):
+                raise RuntimeError(f"Invalid or out-of-order prediction for row {index} in {files[worker]}")
+            out.write(raw.rstrip("\r\n") + "\n")
+        for path, stream in zip(files, streams):
+            if stream.readline():
+                raise RuntimeError(f"Unexpected extra predictions in {path}")
 
 
 def _run_inference_parallel(
-    task: dict,
-    *,
-    model_path: str,
-    paths: dict,
-    gpus: list[int],
-    result_dir: Path,
-    train_method: str,
-    temperature: str,
-    conv_mode: str,
-    batch_size: int,
-    benchmark: str,
-    backbone_id: str,
-    load_4bit: bool | None = None,
-    load_8bit: bool | None = None,
-):
+    task: dict, *, args: argparse.Namespace, model_path: str, paths: dict,
+    gpus: list[int], result_dir: Path, batch_size: int, backbone_id: str,
+    log_path: Path, log_lock: threading.RLock, mirror: bool,
+) -> Path:
+    from utils.infer_shards import load_shard_plan
+
     chunks = len(gpus)
-    print_lock = threading.Lock()
-    failed: list[int] = []
+    policy = args.shard_policy
+    questions, owners = load_shard_plan(task["test_data_path"], chunks, policy)
+    if not questions:
+        raise ValueError(f"Empty question file: {task['test_data_path']}")
+    active = sorted(set(owners))
+    ui_method = INFERENCE_METHOD_MAP.get(task["name"], "default")
+    base_cmd = [
+        sys.executable, "-m", "backbone.shared.eval.model_unified", ui_method,
+        "--method", str(args.method), "--model-path", str(model_path),
+        "--model-base", paths["BASE_MODEL_PATH"],
+        "--question-file", str(task["test_data_path"]),
+        "--image-folder", _task_image_folder(task),
+        "--batch-size", str(batch_size), "--num-chunks", str(chunks),
+        "--temperature", str(args.temperature), "--conv-mode", str(args.conv_mode),
+        "--benchmark", str(args.benchmark),
+    ]
+    _append_infer_backbone_args(
+        base_cmd, paths, backbone_id, train_method=args.method,
+        load_4bit=args.load_4bit, load_8bit=args.load_8bit,
+    )
+    if task["eval"].get("inference_args"):
+        base_cmd.extend(_format_args(task["eval"]["inference_args"], **task))
 
-    def run_chunk(idx: int) -> bool:
-        output_file = result_dir / f"{chunks}_{idx}.jsonl"
-        try:
-            # Build the same command as _run_inference_one_chunk but stream its output.
-            eval_config = task["eval"]
-            ui_method = INFERENCE_METHOD_MAP.get(task["name"], "default")
-            cmd = [
-                sys.executable,
-                "-m",
-                "backbone.shared.eval.model_unified",
-                ui_method,
-                "--method",
-                str(train_method),
-                "--model-path",
-                str(model_path),
-                "--model-base",
-                paths["BASE_MODEL_PATH"],
-                "--question-file",
-                str(task["test_data_path"]),
-                "--image-folder",
-                _task_image_folder(task),
-                "--answers-file",
-                str(output_file),
-                "--batch-size",
-                str(int(batch_size)),
-                "--num-chunks",
-                str(chunks),
-                "--chunk-idx",
-                str(idx),
-                "--temperature",
-                str(temperature),
-                "--conv-mode",
-                str(conv_mode),
-                "--benchmark",
-                str(benchmark),
-            ]
-            cmd = _append_infer_backbone_args(
-                cmd,
-                paths,
-                backbone_id,
-                train_method=train_method,
-                load_4bit=load_4bit,
-                load_8bit=load_8bit,
-            )
-            if eval_config.get("inference_args"):
-                cmd.extend(_format_args(eval_config["inference_args"], **task))
+    def log(msg):
+        _log_line(msg, log_file=log_path, mirror=mirror, lock=log_lock)
 
-            env = os.environ.copy()
-            env["CUDA_VISIBLE_DEVICES"] = str(gpus[idx])
+    # Keep stale shards out of the current run and publish only validated output.
+    with tempfile.TemporaryDirectory(prefix=".infer-", dir=result_dir) as directory:
+        files = [Path(directory) / f"{chunks}_{i}.jsonl" for i in range(chunks)]
+        for idx in set(range(chunks)) - set(active):
+            files[idx].touch()
 
-            rc = _stream_run(
-                cmd,
-                cwd=PROJECT_ROOT,
-                env=env,
-                log_file=result_dir / "_infer_process_log.txt",
-                lock=print_lock,
-            )
-            if rc != 0:
-                raise RuntimeError(f"inference subprocess failed with code {rc}")
-            with print_lock:
-                print(f"  Chunk {idx} completed on GPU {gpus[idx]}")
-            return True
-        except Exception as e:
-            with print_lock:
-                print(f"  Chunk {idx} failed on GPU {gpus[idx]}: {e}")
-            return False
+        def run_chunk(idx):
+            env = _infer_worker_env(gpus[idx], policy, getattr(args, "debug", False))
+            delay = args.infer_stagger_seconds * idx
+            if delay:
+                time.sleep(delay)
+            device = "NPU" if env.get("PRISM_AUTO_NPU") == "1" else "GPU"
+            log(f"Chunk {idx} on {device} {gpus[idx]} ({policy})")
+            cmd = base_cmd + ["--answers-file", str(files[idx]), "--chunk-idx", str(idx)]
+            rc = _stream_run(cmd, cwd=PROJECT_ROOT, env=env, log_file=log_path,
+                             lock=log_lock, mirror=mirror)
+            if rc:
+                raise RuntimeError(f"Chunk {idx} on {device} {gpus[idx]} exited with code {rc}")
+            log(f"Chunk {idx} completed on {device} {gpus[idx]}")
 
-    import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(active)) as pool:
+            futures = [pool.submit(run_chunk, idx) for idx in active]
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=chunks) as ex:
-        futs = {ex.submit(run_chunk, i): i for i in range(chunks)}
-        for fut in concurrent.futures.as_completed(futs):
-            idx = futs[fut]
-            try:
-                ok = fut.result()
-                if not ok:
-                    failed.append(idx)
-            except Exception:
-                failed.append(idx)
-
-    if failed:
-        raise RuntimeError(f"Failed chunks: {failed}")
+        merged = Path(directory) / "merge.jsonl"
+        # ScienceQA adds a task-specific suffix and image marker to the prompt.
+        _merge_inference_chunks(files, merged, questions, owners, check_prompt=ui_method == "default")
+        for path in files + [merged]:
+            path.replace(result_dir / path.name)
+        log(f"Merged {len(questions)} answers in input order")
+    return result_dir / "merge.jsonl"
 
 
-def _run_evaluation(task: dict, *, result_file: Path, output_dir: Path):
+def _evaluation_command(task: dict, *, result_file: Path, output_dir: Path) -> list[str]:
     eval_config = task["eval"]
     eval_task = EVAL_TASK_MAP.get(task["name"])
     if eval_task is None:
-        raise SystemExit(f"No evaluation task mapping for {task['name']}")
+        raise RuntimeError(f"No evaluation task mapping for {task['name']}")
 
     cmd = [sys.executable, "-m", "backbone.shared.eval.eval_unified", eval_task]
     if eval_task != "gqa":
@@ -838,8 +776,7 @@ def _run_evaluation(task: dict, *, result_file: Path, output_dir: Path):
             )
         )
 
-    print("Evaluation command:", " ".join(map(str, cmd)))
-    subprocess.run([str(x) for x in cmd], cwd=str(PROJECT_ROOT), check=True)
+    return cmd
 
 
 def _infer_y_label(model_path: str, checkpoint_task: str) -> str:
@@ -994,15 +931,12 @@ def cmd_train(args: argparse.Namespace) -> int:
 
 
 def cmd_infer(args: argparse.Namespace) -> int:
-    # benchmark configs are imported in *this* process
-    env = _build_env()
-    env["PYPRISM_LOG_LEVEL"] = "DEBUG" if bool(getattr(args, "debug", False)) else "INFER"
     backbone_id, paths = _resolve_backbone_context(getattr(args, "backbone", None))
     ckpt_suffix = get_checkpoint_suffix(backbone_id)
     if not getattr(args, "checkpoint_suffix", None) or args.checkpoint_suffix == "_llava":
         args.checkpoint_suffix = ckpt_suffix
     task_ids = _parse_task_ids(args.tasks)
-    stamp = _run_stamp()
+    stamp = datetime.now().strftime("%m-%d-%H-%M-%S-%f")
     mirror = False
 
     method_cfg = _load_method_config(args.method)
@@ -1013,6 +947,10 @@ def cmd_infer(args: argparse.Namespace) -> int:
     if infer_bs is None:
         infer_bs = method_cfg.get("INFER_DEFAULTS", {}).get("batch_size", 1)
     infer_bs = int(infer_bs)
+    if infer_bs < 1:
+        raise SystemExit("--batch-size must be positive")
+    if not math.isfinite(args.infer_stagger_seconds) or args.infer_stagger_seconds < 0:
+        raise SystemExit("--infer-stagger-seconds must be finite and non-negative")
 
     if _is_zeroshot_infer:
         # Zeroshot: no checkpoint path; weights only from BASE_MODEL_PATH (--model-base)
@@ -1037,8 +975,8 @@ def cmd_infer(args: argparse.Namespace) -> int:
     _infer_display_model = str(paths["BASE_MODEL_PATH"]) if _is_zeroshot_infer else model_path
 
     gpus = [int(x.strip()) for x in args.gpus.split(",") if x.strip() != ""]
-    if not gpus:
-        raise SystemExit("Invalid --gpus. Example: --gpus 0,1")
+    if not gpus or len(gpus) != len(set(gpus)) or min(gpus) < 0:
+        raise SystemExit("Expected distinct, non-negative device IDs, e.g. --gpus 0,1")
 
     for task_id in task_ids:
         task = _get_task_config(
@@ -1057,49 +995,6 @@ def cmd_infer(args: argparse.Namespace) -> int:
             / args.method
             / f"{_infer_log_stem}.txt"
         )
-
-        def _do_infer_eval() -> int:
-            result_dir = _infer_result_dir(
-                paths,
-                benchmark=args.benchmark,
-                method=args.method,
-                task_name=task["name"],
-                stage=args.stage,
-                backbone_id=backbone_id,
-            )
-            result_dir.mkdir(parents=True, exist_ok=True)
-
-            print("Running inference in parallel...")
-            _run_inference_parallel(
-                task,
-                model_path=model_path,
-                paths=paths,
-                gpus=gpus,
-                result_dir=result_dir,
-                train_method=args.method,
-                temperature=args.temperature,
-                conv_mode=args.conv_mode,
-                batch_size=infer_bs,
-                benchmark=args.benchmark,
-                backbone_id=backbone_id,
-                load_4bit=getattr(args, "load_4bit", None),
-                load_8bit=getattr(args, "load_8bit", None),
-            )
-
-            print("\nMerging results...")
-            merged_file = result_dir / "merge.jsonl"
-            with open(merged_file, "w", encoding="utf-8") as out:
-                chunks = len(gpus)
-                for idx in range(chunks):
-                    chunk_file = result_dir / f"{chunks}_{idx}.jsonl"
-                    if chunk_file.exists():
-                        out.write(chunk_file.read_text(encoding="utf-8"))
-                    else:
-                        print(f"Warning: {chunk_file} not found")
-
-            print("\nRunning evaluation...")
-            _run_evaluation(task, result_file=merged_file, output_dir=result_dir)
-            return 0
 
         _ensure_parent(log_path)
         with open(log_path, "w", encoding="utf-8") as f:
@@ -1141,140 +1036,15 @@ def cmd_infer(args: argparse.Namespace) -> int:
             )
             result_dir.mkdir(parents=True, exist_ok=True)
 
-            print("Running inference in parallel...")
-            # Stream each chunk subprocess into the same log file
-            # by pointing the per-chunk streaming log to `log_path`.
-            def _run_infer_chunks():
-                chunks = len(gpus)
-                failed_chunks: list[int] = []
-
-                def run_chunk(idx: int) -> bool:
-                    output_file = result_dir / f"{chunks}_{idx}.jsonl"
-                    try:
-                        eval_config = task["eval"]
-                        ui_method = INFERENCE_METHOD_MAP.get(task["name"], "default")
-
-                        cmd = [
-                            sys.executable,
-                            "-m",
-                            "backbone.shared.eval.model_unified",
-                            ui_method,
-                            "--method",
-                            str(args.method),
-                            "--model-path",
-                            str(model_path),
-                            "--model-base",
-                            paths["BASE_MODEL_PATH"],
-                            "--question-file",
-                            str(task["test_data_path"]),
-                            "--image-folder",
-                            _task_image_folder(task),
-                            "--answers-file",
-                            str(output_file),
-                            "--batch-size",
-                            str(int(infer_bs)),
-                            "--num-chunks",
-                            str(chunks),
-                            "--chunk-idx",
-                            str(idx),
-                            "--temperature",
-                            str(args.temperature),
-                            "--conv-mode",
-                            str(args.conv_mode),
-                            "--benchmark",
-                            str(args.benchmark),
-                        ]
-                        cmd = _append_infer_backbone_args(
-                            cmd,
-                            paths,
-                            backbone_id,
-                            train_method=args.method,
-                            load_4bit=getattr(args, "load_4bit", None),
-                            load_8bit=getattr(args, "load_8bit", None),
-                        )
-                        if eval_config.get("inference_args"):
-                            cmd.extend(_format_args(eval_config["inference_args"], **task))
-
-                        env = os.environ.copy()
-                        env["CUDA_VISIBLE_DEVICES"] = str(gpus[idx])
-                        rc = _stream_run(cmd, cwd=PROJECT_ROOT, env=env, log_file=log_path, lock=log_lock, mirror=mirror)
-                        return rc == 0
-                    except Exception as e:
-                        import traceback
-
-                        _log_line(
-                            f"  Chunk {idx} crashed before/while launching subprocess: {e}",
-                            log_file=log_path,
-                            mirror=mirror,
-                            lock=log_lock,
-                        )
-                        tb = traceback.format_exc()
-                        for line in tb.splitlines():
-                            _log_line(f"    {line}", log_file=log_path, mirror=mirror, lock=log_lock)
-                        return False
-
-                import concurrent.futures
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(gpus)) as ex:
-                    futs = {ex.submit(run_chunk, i): i for i in range(len(gpus))}
-                    for fut in concurrent.futures.as_completed(futs):
-                        idx = futs[fut]
-                        ok = False
-                        try:
-                            ok = fut.result()
-                        except Exception:
-                            ok = False
-                        if ok:
-                            _log_line(
-                                f"  Chunk {idx} completed on GPU {gpus[idx]}",
-                                log_file=log_path,
-                                mirror=mirror,
-                                lock=log_lock,
-                            )
-                        else:
-                            _log_line(
-                                f"  Chunk {idx} failed on GPU {gpus[idx]}",
-                                log_file=log_path,
-                                mirror=mirror,
-                                lock=log_lock,
-                            )
-                            failed_chunks.append(idx)
-
-                if failed_chunks:
-                    raise RuntimeError(f"Failed chunks: {failed_chunks}")
-
-            _run_infer_chunks()
-
-            _log_line("\nMerging results...", log_file=log_path, mirror=mirror, lock=log_lock)
-            merged_file = result_dir / "merge.jsonl"
-            with open(merged_file, "w", encoding="utf-8") as out:
-                chunks = len(gpus)
-                for idx in range(chunks):
-                    chunk_file = result_dir / f"{chunks}_{idx}.jsonl"
-                    if chunk_file.exists():
-                        out.write(chunk_file.read_text(encoding="utf-8"))
-                    else:
-                        _log_line(f"Warning: {chunk_file} not found", log_file=log_path, mirror=mirror, lock=log_lock)
+            print(f"Running inference on {args.gpus} (batch size {infer_bs} per device). Log: {log_path}", flush=True)
+            merged_file = _run_inference_parallel(
+                task, args=args, model_path=model_path, paths=paths, gpus=gpus,
+                result_dir=result_dir, batch_size=infer_bs, backbone_id=backbone_id,
+                log_path=log_path, log_lock=log_lock, mirror=mirror,
+            )
 
             _log_line("\nRunning evaluation...", log_file=log_path, mirror=mirror, lock=log_lock)
-            eval_task = EVAL_TASK_MAP.get(task["name"])
-            if eval_task is None:
-                raise RuntimeError(f"No evaluation task mapping for {task['name']}")
-            eval_cmd = [sys.executable, "-m", "backbone.shared.eval.eval_unified", eval_task]
-            if eval_task != "gqa":
-                eval_cmd.extend(["--result-file", str(merged_file), "--output-dir", str(result_dir)])
-            if task["eval"].get("eval_args"):
-                task_copy = dict(task)
-                task_copy.pop("output_dir", None)
-                task_copy.pop("result_file", None)
-                eval_cmd.extend(
-                    _format_args(
-                        task["eval"]["eval_args"],
-                        result_file=str(merged_file),
-                        output_dir=str(result_dir),
-                        **task_copy,
-                    )
-                )
+            eval_cmd = _evaluation_command(task, result_file=merged_file, output_dir=result_dir)
             rc = _stream_run(eval_cmd, cwd=PROJECT_ROOT, env=os.environ.copy(), log_file=log_path, lock=log_lock, mirror=mirror)
             if rc != 0:
                 raise RuntimeError(f"evaluation subprocess failed with code {rc}")
@@ -1283,8 +1053,7 @@ def cmd_infer(args: argparse.Namespace) -> int:
         except Exception as e:
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(f"\nTask {task_id} failed: {e}\n")
-            if mirror:
-                print(f"Task {task_id} failed: {e}")
+            print(f"Task {task_id} failed: {e}. See {log_path}", file=sys.stderr)
             rc = 1
 
         if rc != 0:
@@ -1340,7 +1109,16 @@ def main() -> None:
     p_infer = sub.add_parser("infer", help="Infer+eval tasks")
     p_infer.add_argument("tasks", nargs="*", help="Task IDs to evaluate (e.g. 0 1 2)")
     p_infer.add_argument("--benchmark", default="coin")
-    p_infer.add_argument("--gpus", default="0,1")
+    p_infer.add_argument("--gpus", default="0,1", help="Comma-separated device IDs, one worker per device")
+    p_infer.add_argument(
+        "--shard-policy", choices=("static", "image_cost"),
+        default=os.environ.get("MCIT_SHARD_POLICY", "static").strip().lower(),
+        help="Contiguous chunks (default) or balanced groups of questions sharing an image",
+    )
+    p_infer.add_argument(
+        "--infer-stagger-seconds", type=float, default=0.0,
+        help="Delay worker i by i times this many seconds to stagger model loading",
+    )
     p_infer.add_argument("--checkpoint-task", default="7")
     p_infer.add_argument("--checkpoint-suffix", default="_llava")
     p_infer.add_argument("--model-path", default="")

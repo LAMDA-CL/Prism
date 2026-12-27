@@ -2,9 +2,7 @@
 import os
 from typing import Any, Dict, Iterator, List
 
-from backbone.shared.multimodal.data_processor import get_chunk
-
-from .io import load_questions
+from utils.infer_shards import load_shard_plan
 
 
 class InferenceDataset:
@@ -16,8 +14,11 @@ class InferenceDataset:
 
     def load(self) -> List[Dict[str, Any]]:
         if self._samples is None:
-            samples = load_questions(self.question_file)
-            self._samples = get_chunk(samples, self.num_chunks, self.chunk_idx)
+            if not 0 <= self.chunk_idx < self.num_chunks:
+                raise ValueError(f"Invalid chunk {self.chunk_idx} of {self.num_chunks}")
+            policy = os.environ.get("MCIT_SHARD_POLICY", "static").strip().lower()
+            samples, owners = load_shard_plan(self.question_file, self.num_chunks, policy)
+            self._samples = [row for row, owner in zip(samples, owners) if owner == self.chunk_idx]
         return self._samples
 
     def __len__(self) -> int:
